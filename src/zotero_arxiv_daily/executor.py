@@ -29,6 +29,38 @@ def normalize_path_patterns(patterns: list[str] | ListConfig | None, config_key:
     return list(patterns)
 
 
+# --- Rate limiting and retry for LLM calls (free-tier APIs such as Gemini allow ~15 requests/min) ---
+import time as _time
+from . import protocol as _protocol
+
+_original_request_llm = _protocol._request_llm
+_last_llm_call = [0.0]
+
+
+def _request_llm_with_retry(openai_client, llm_params, messages, *args, **kwargs):
+    interval = float(llm_params.get("min_interval_seconds", 0) or 0)
+    max_retries = int(llm_params.get("rate_limit_retries", 5) or 0)
+    for attempt in range(max_retries + 1):
+        wait = interval - (_time.monotonic() - _last_llm_call[0])
+        if wait > 0:
+            _time.sleep(wait)
+        try:
+            return _original_request_llm(openai_client, llm_params, messages, *args, **kwargs)
+        except Exception as e:
+            status = getattr(e, "status_code", None)
+            if status in (429, 500, 502, 503, 504) and attempt < max_retries:
+                backoff = min(65, 15 * (attempt + 1))
+                logger.info(f"LLM returned {status}, retrying in {backoff}s ({attempt + 1}/{max_retries})")
+                _time.sleep(backoff)
+                continue
+            raise
+        finally:
+            _last_llm_call[0] = _time.monotonic()
+
+
+_protocol._request_llm = _request_llm_with_retry
+
+
 def add_translated_abstract(paper, openai_client, llm_params) -> None:
     """Translate the abstract with the LLM and append it below the TLDR in the email."""
     import html as _html
